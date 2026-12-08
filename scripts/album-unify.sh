@@ -119,12 +119,15 @@ for file in "${files[@]}"; do
     echo "Tagging [${gkey#*|}]: $file"
     if [[ $DRY_RUN == 1 ]]; then continue; fi
 
+    # Ogg/Opus keep tags on the audio stream, so set them there as well as globally.
     if ffmpeg -hide_banner -loglevel error -nostdin -y \
         -i "$file" \
         -map 0 -map_metadata 0 -map_chapters 0 \
         -c copy \
         -metadata "${file_aakey["$file"]}=$VA" \
         -metadata "compilation=1" \
+        -metadata:s:a:0 "${file_aakey["$file"]}=$VA" \
+        -metadata:s:a:0 "compilation=1" \
         "${opts[@]}" "$tmp"; then
         if mv -f -- "$tmp" "$file"; then
             echo "Updated: $file"
