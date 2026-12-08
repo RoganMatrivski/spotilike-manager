@@ -6,7 +6,8 @@ No more `docker exec`.
 
 - **Convert FLAC → Opus** runs `scripts/flac-to-opus.sh <album dir>`
 - **Unify album artist** runs `scripts/album-unify.sh -a <artist> -- <album dir>/*`
-  (dry run is ticked by default)
+  (dry run is ticked by default). Normally it only touches albums split across album
+  artists; tick **force** to set the album artist on every file regardless.
 - **Move this folder to music** (download folders only) moves the album to
   `music/<artist or label>/<album>`. It suggests existing music folders, never overwrites
   an album that's already there, and waits until no job is running.

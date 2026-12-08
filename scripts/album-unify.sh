@@ -3,10 +3,12 @@
 #   ./album-unify.sh [--album-artist NAME] /path/to/album/*
 #   ./album-unify.sh -a "Custom Artist" /path/to/album/*
 #   DRY_RUN=1 ./album-unify.sh -a "Custom Artist" /path/to/album/*
+#   ./album-unify.sh --force -a "Custom Artist" /path/to/album/*   (tag every file, even if not split)
 
 set -u
 
 VA="Various Artists"
+FORCE=0
 
 while (($#)); do
     case "$1" in
@@ -17,6 +19,10 @@ while (($#)); do
             fi
             VA=$2
             shift 2
+            ;;
+        -f|--force)
+            FORCE=1
+            shift
             ;;
         --)
             shift
@@ -106,8 +112,10 @@ failed=0
 
 for file in "${files[@]}"; do
     gkey=${file_group["$file"]}
-    (( ${group_count["$gkey"]} > 1 )) || continue
-    [[ -z ${file_done["$file"]+x} ]] || continue
+    if [[ $FORCE != 1 ]]; then
+        (( ${group_count["$gkey"]} > 1 )) || continue
+        [[ -z ${file_done["$file"]+x} ]] || continue
+    fi
 
     name=${file##*/}
     ext=${name##*.}

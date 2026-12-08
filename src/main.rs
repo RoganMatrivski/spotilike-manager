@@ -151,6 +151,8 @@ async fn home(cx: &Cx) -> Result<impl View> {
                 <input name="artist" placeholder="Various Artists">
                 <label><input type="checkbox" name="dry_run" value="1" checked="">" dry run"</label>
                 " "
+                <label><input type="checkbox" name="force" value="1">" force (retag every file, even if not split)"</label>
+                " "
                 <button>"Unify album artist"</button>
             </form>
         }
@@ -326,6 +328,7 @@ struct RunForm {
     action: String,
     artist: Option<String>,
     dry_run: Option<String>,
+    force: Option<String>,
 }
 
 #[page(POST "./run")]
@@ -345,7 +348,11 @@ async fn run(cx: &Cx, Form(input): Form<RunForm>) -> Result<impl View> {
         "unify" => {
             let artist = input.artist.as_deref().map(str::trim).filter(|a| !a.is_empty());
             cmd.arg(script("album-unify.sh"))
-                .args(["-a", artist.unwrap_or("Various Artists"), "--"]);
+                .args(["-a", artist.unwrap_or("Various Artists")]);
+            if input.force.is_some() {
+                cmd.arg("--force");
+            }
+            cmd.arg("--");
             for entry in std::fs::read_dir(&dir)? {
                 cmd.arg(entry?.path());
             }
@@ -370,7 +377,8 @@ async fn run(cx: &Cx, Form(input): Form<RunForm>) -> Result<impl View> {
         let _guard = guard;
         let status = run_job(cmd, &tx).await;
         let _ = tx.send(match status {
-            Ok(status) => format!("== finished: {status}"),
+            Ok((status, 0)) => format!("== finished: {status} (no output: nothing needed changing)"),
+            Ok((status, _)) => format!("== finished: {status}"),
             Err(error) => format!("== failed to run: {error}"),
         });
     });
@@ -438,13 +446,16 @@ fn move_into(src: &Path, music: &Path, dest: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-async fn run_job(mut cmd: Command, tx: &mpsc::UnboundedSender<String>) -> std::io::Result<std::process::ExitStatus> {
+/// Runs `cmd`, forwarding each output line; returns the exit status and line count.
+async fn run_job(mut cmd: Command, tx: &mpsc::UnboundedSender<String>) -> std::io::Result<(std::process::ExitStatus, usize)> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+    let mut count = 0;
     while let Some(line) = lines.next_line().await? {
+        count += 1;
         let _ = tx.send(line);
     }
-    child.wait().await
+    Ok((child.wait().await?, count))
 }
 
 #[cfg(test)]
