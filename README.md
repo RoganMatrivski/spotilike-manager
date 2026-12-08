@@ -10,6 +10,9 @@ No more `docker exec`.
 - **Move this folder to music** (download folders only) moves the album to
   `music/<artist or label>/<album>`. It suggests existing music folders, never overwrites
   an album that's already there, and waits until no job is running.
+- **Find albums that need fixing** (`/check`, or "check this folder" on any folder) scans
+  for leftover FLAC files and albums split across album artists, listing results as it goes.
+- Album folders show each file's format, artist, album artist and album, read with `ffprobe`.
 
 Jobs only run on a folder inside a library, never on a whole library. Only one job runs at a time. A job keeps running if you close the tab.
 

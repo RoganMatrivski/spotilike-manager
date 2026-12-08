@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -84,12 +85,15 @@ async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 <style>
                     "body { font-family: system-ui, sans-serif; max-width: 60rem; margin: 1rem auto; padding: 0 1rem; }
                     pre { background: #111; color: #ddd; padding: 1rem; overflow-x: auto; white-space: pre-wrap; }
-                    form { margin: .5rem 0; } li { margin: .15rem 0; }"
+                    form { margin: .5rem 0; } li { margin: .15rem 0; }
+                    table { border-collapse: collapse; } td, th { text-align: left; padding: .2rem .6rem .2rem 0; }
+                    .bad { color: #c62828; }"
                 </style>
                 topcoat::dev::script()
             </head>
             <body>
                 <h1><a href=(href!(home))>"Spotilike manager"</a></h1>
+                <p><a href=(href!(check))>"Find albums that need fixing"</a></p>
                 (slot)
             </body>
         </html>
@@ -114,13 +118,24 @@ async fn home(cx: &Cx) -> Result<impl View> {
     let parent = rel.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
     // Folders already in music, offered as suggestions for where a download goes.
     let can_move = rel.contains('/') && !rel.starts_with("music/");
+    let probed = probe_all(&if rel.is_empty() { PathBuf::new() } else { locate(&rel)? }, &files).await;
+    let problems = issues(&probed);
     let music_dirs = if can_move { locate("music").and_then(|m| list(&m)).map(|(d, _)| d).unwrap_or_default() } else { Vec::new() };
 
     Ok(view! {
         <h2>"/" (rel.as_str())</h2>
         if !rel.is_empty() {
-            <p><a href=(href!(home).query([("dir", parent.as_str())]))>"⬑ up"</a></p>
+            <p>
+                <a href=(href!(home).query([("dir", parent.as_str())]))>"⬑ up"</a>
+                " · "
+                <a href=(href!(check).query([("dir", rel.as_str())]))>"check this folder for problems"</a>
+            </p>
         }
+        <ul class="bad">
+            for problem in &problems {
+                <li>(problem.as_str())</li>
+            }
+        </ul>
         // Actions need a folder below a library root, never a whole library at once.
         if rel.contains('/') {
 
@@ -157,11 +172,152 @@ async fn home(cx: &Cx) -> Result<impl View> {
             for name in &dirs {
                 <li>"📁 " <a href=(href!(home).query([("dir", format!("{prefix}{name}"))]))>(name.as_str())</a></li>
             }
-            for name in &files {
-                <li>(name.as_str())</li>
-            }
         </ul>
+        if !probed.is_empty() {
+            <table>
+                <tr><th>"File"</th><th>"Format"</th><th>"Artist"</th><th>"Album artist"</th><th>"Album"</th></tr>
+                for (name, tags) in &probed {
+                    <tr>
+                        <td>(name.as_str())</td>
+                        match tags {
+                            Some(t) => {
+                                <td>(t.codec.as_str())</td>
+                                <td>(t.artist.as_str())</td>
+                                <td>(t.album_artist.as_str())</td>
+                                <td>(t.album.as_str())</td>
+                            }
+                            None => <td>"not audio"</td>,
+                        }
+                    </tr>
+                }
+            </table>
+        }
     })
+}
+
+/// Scans every folder below `?dir=` (or all libraries) and lists the ones the
+/// scripts can fix, streaming results as it goes.
+#[page("./check")]
+async fn check(cx: &Cx) -> Result<impl View> {
+    let rel = query_params::<BrowseQuery>(cx)?.dir.clone().unwrap_or_default();
+    let rel = rel.trim_matches('/').to_owned();
+    let mut stack = if rel.is_empty() { roots() } else { vec![(rel.clone(), locate(&rel)?)] };
+    stack.reverse();
+
+    Ok(view! {
+        <h2>"Needs fixing: /" (rel.as_str())</h2>
+        (live! {
+            let mut found: Vec<(String, Vec<String>)> = Vec::new();
+            let mut scanned = 0;
+            emit! { <p>"Scanning…"</p> }?;
+            // shortcut: probes files one at a time; parallelise if a full-library scan is too slow.
+            loop {
+                let next = stack.pop();
+                let status = match &next {
+                    Some((rel, path)) => {
+                        let (dirs, files) = list(path)?;
+                        stack.extend(dirs.iter().rev().map(|d| (format!("{rel}/{d}"), path.join(d))));
+                        let problems = issues(&probe_all(path, &files).await);
+                        scanned += 1;
+                        if !problems.is_empty() {
+                            found.push((rel.clone(), problems));
+                        }
+                        format!("Scanned {scanned} folders, now in {rel}…")
+                    }
+                    None => format!("Done: scanned {scanned} folders, {} need fixing.", found.len()),
+                };
+                let token = emit! {
+                    <p>(status.as_str())</p>
+                    <ul>
+                        for (dir, problems) in &found {
+                            <li>
+                                <a href=(href!(home).query([("dir", dir.as_str())]))>(dir.as_str())</a>
+                                <ul class="bad">
+                                    for problem in problems {
+                                        <li>(problem.as_str())</li>
+                                    }
+                                </ul>
+                            </li>
+                        }
+                    </ul>
+                }?;
+                if next.is_none() {
+                    break Ok(token);
+                }
+            }
+        })
+    })
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Tags {
+    codec: String,
+    artist: String,
+    album_artist: String,
+    album: String,
+}
+
+/// Reads `ffprobe -of default` output, matching the tag names album-unify.sh reads.
+fn parse_probe(out: &str) -> Tags {
+    let mut tags = Tags::default();
+    for line in out.lines() {
+        let line = line.strip_prefix("TAG:").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let slot = match key.to_lowercase().as_str() {
+            "codec_name" => &mut tags.codec,
+            "artist" => &mut tags.artist,
+            "album_artist" | "albumartist" | "album artist" => &mut tags.album_artist,
+            "album" => &mut tags.album,
+            _ => continue,
+        };
+        if slot.is_empty() {
+            *slot = value.to_owned();
+        }
+    }
+    tags
+}
+
+/// Tags of the first audio stream, or `None` for files without audio (covers, logs, …).
+async fn probe(path: &Path) -> Option<Tags> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name:stream_tags:format_tags"])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let tags = parse_probe(&String::from_utf8_lossy(&out.stdout));
+    (!tags.codec.is_empty()).then_some(tags)
+}
+
+async fn probe_all(dir: &Path, files: &[String]) -> Vec<(String, Option<Tags>)> {
+    let mut out = Vec::new();
+    for name in files {
+        out.push((name.clone(), probe(&dir.join(name)).await));
+    }
+    out
+}
+
+/// Problems the two scripts fix: leftover FLAC files, and an album whose
+/// tracks disagree on album artist (falling back to artist, like album-unify.sh).
+fn issues(files: &[(String, Option<Tags>)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let flac = files.iter().filter(|(name, _)| name.to_lowercase().ends_with(".flac")).count();
+    if flac > 0 {
+        out.push(format!("{flac} FLAC file(s) to convert"));
+    }
+    let mut albums: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for tags in files.iter().filter_map(|(_, t)| t.as_ref()).filter(|t| !t.album.is_empty()) {
+        let artist = if tags.album_artist.is_empty() { &tags.artist } else { &tags.album_artist };
+        albums.entry(&tags.album).or_default().insert(artist);
+    }
+    for (album, artists) in albums.into_iter().filter(|(_, a)| a.len() > 1) {
+        let list = artists.into_iter().collect::<Vec<_>>().join(", ");
+        out.push(format!("\"{album}\" is split across album artists: {list}"));
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -310,6 +466,26 @@ mod tests {
         assert!(resolve(&root, "missing").is_err());
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn parse_probe_reads_first_value_of_each_tag() {
+        let out = "codec_name=opus\nTAG:ARTIST=A\nTAG:album_artist=AA\nTAG:ALBUM=X\nTAG:artist=ignored\n";
+        let tags = parse_probe(out);
+        assert_eq!(tags, Tags { codec: "opus".into(), artist: "A".into(), album_artist: "AA".into(), album: "X".into() });
+    }
+
+    #[test]
+    fn issues_flags_flac_and_split_albums_only() {
+        let t = |artist: &str, aa: &str, album: &str| Some(Tags { codec: "opus".into(), artist: artist.into(), album_artist: aa.into(), album: album.into() });
+        let split = [("1.opus".to_owned(), t("A", "", "X")), ("2.opus".to_owned(), t("B", "", "X")), ("c.jpg".to_owned(), None)];
+        assert_eq!(issues(&split), ["\"X\" is split across album artists: A, B"]);
+
+        let fixed = [("1.opus".to_owned(), t("A", "VA", "X")), ("2.opus".to_owned(), t("B", "VA", "X"))];
+        assert!(issues(&fixed).is_empty());
+
+        let flac = [("1.FLAC".to_owned(), t("A", "", "X"))];
+        assert_eq!(issues(&flac), ["1 FLAC file(s) to convert"]);
     }
 
     #[test]
