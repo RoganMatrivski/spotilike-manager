@@ -1,0 +1,10 @@
+[package]
+name = "spotilike-manager"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# topcoat is pre-1.0 and says to expect breaking changes, so pin exactly.
+topcoat = "=0.12.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync"] }
+serde = { version = "1", features = ["derive"] }
