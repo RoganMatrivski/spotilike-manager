@@ -1,14 +1,17 @@
 # spotilike-manager
 
-A small web UI for the `spotilike` music stack. Browse `/data/music`, open an album
-folder, and run the fix-up scripts on it, with the output streamed live to the page.
+A small web UI for the `spotilike` music stack. Browse `/data/music` and `/data/downloads`,
+open an album folder, and run the fix-up scripts on it, with the output streamed live to the page.
 No more `docker exec`.
 
 - **Convert FLAC → Opus** runs `scripts/flac-to-opus.sh <album dir>`
 - **Unify album artist** runs `scripts/album-unify.sh -a <artist> -- <album dir>/*`
   (dry run is ticked by default)
+- **Move this folder to music** (download folders only) moves the album to
+  `music/<artist or label>/<album>`. It suggests existing music folders, never overwrites
+  an album that's already there, and waits until no job is running.
 
-Only one job runs at a time. A job keeps running if you close the tab.
+Jobs only run on a folder inside a library, never on a whole library. Only one job runs at a time. A job keeps running if you close the tab.
 
 ## Deploy (add to the spotilike compose)
 
@@ -29,7 +32,8 @@ Only one job runs at a time. A job keeps running if you close the tab.
 The app has **no login**. Keep it on a private entrypoint, or put a Traefik
 `basicauth` middleware in front of it.
 
-Environment (defaults are set in the Dockerfile): `MUSIC_DIR=/data/music`,
+Environment (defaults are set in the Dockerfile): `LIBRARY_DIRS=/data/music,/data/downloads`
+(comma-separated, each shown by its folder name),
 `SCRIPTS_DIR=/app/scripts`, `HOST=0.0.0.0`, `PORT=3000`. The container runs as `1001:1001`,
 like the rest of the stack.
 

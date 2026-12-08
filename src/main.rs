@@ -1,5 +1,5 @@
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::Arc,
 };
@@ -26,8 +26,20 @@ async fn main() {
 /// Only one script runs at a time, so two jobs never rewrite the same files.
 struct JobLock(Arc<Mutex<()>>);
 
-fn music_root() -> PathBuf {
-    std::env::var_os("MUSIC_DIR").map_or_else(|| "/data/music".into(), PathBuf::from)
+/// Library folders from `LIBRARY_DIRS` (comma-separated), each named by its last path segment.
+fn roots() -> Vec<(String, PathBuf)> {
+    let dirs = std::env::var("LIBRARY_DIRS").unwrap_or_else(|_| "/data/music,/data/downloads".into());
+    dirs.split(',')
+        .map(|d| PathBuf::from(d.trim()))
+        .filter_map(|d| Some((d.file_name()?.to_string_lossy().into_owned(), d)))
+        .collect()
+}
+
+/// Maps `"<root name>/<sub path>"` to a directory inside that library root.
+fn locate(rel: &str) -> Result<PathBuf> {
+    let (name, sub) = rel.split_once('/').unwrap_or((rel, ""));
+    let (_, root) = roots().into_iter().find(|(n, _)| n == name).ok_or_else(|| bad_request("unknown library folder"))?;
+    resolve(&root, sub)
 }
 
 fn script(name: &str) -> PathBuf {
@@ -93,14 +105,24 @@ struct BrowseQuery {
 async fn home(cx: &Cx) -> Result<impl View> {
     let rel = query_params::<BrowseQuery>(cx)?.dir.clone().unwrap_or_default();
     let rel = rel.trim_matches('/').to_owned();
-    let (dirs, files) = list(&resolve(&music_root(), &rel)?)?;
+    let (dirs, files) = if rel.is_empty() {
+        (roots().into_iter().map(|(name, _)| name).collect(), Vec::new())
+    } else {
+        list(&locate(&rel)?)?
+    };
     let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
     let parent = rel.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+    // Folders already in music, offered as suggestions for where a download goes.
+    let can_move = rel.contains('/') && !rel.starts_with("music/");
+    let music_dirs = if can_move { locate("music").and_then(|m| list(&m)).map(|(d, _)| d).unwrap_or_default() } else { Vec::new() };
 
     Ok(view! {
         <h2>"/" (rel.as_str())</h2>
         if !rel.is_empty() {
             <p><a href=(href!(home).query([("dir", parent.as_str())]))>"⬑ up"</a></p>
+        }
+        // Actions need a folder below a library root, never a whole library at once.
+        if rel.contains('/') {
 
             <form method="post" action=(href!(run))>
                 <input type="hidden" name="dir" value=(rel.as_str())>
@@ -115,6 +137,20 @@ async fn home(cx: &Cx) -> Result<impl View> {
                 <label><input type="checkbox" name="dry_run" value="1" checked="">" dry run"</label>
                 " "
                 <button>"Unify album artist"</button>
+            </form>
+        }
+        if can_move {
+            <form method="post" action=(href!(move_to_music))>
+                <input type="hidden" name="dir" value=(rel.as_str())>
+                "music/ "
+                <input name="dest" list="music-dirs" placeholder="Artist or label folder" required="">
+                <datalist id="music-dirs">
+                    for name in &music_dirs {
+                        <option value=(name.as_str())></option>
+                    }
+                </datalist>
+                " "
+                <button>"Move this folder to music"</button>
             </form>
         }
         <ul>
@@ -138,7 +174,10 @@ struct RunForm {
 
 #[page(POST "./run")]
 async fn run(cx: &Cx, Form(input): Form<RunForm>) -> Result<impl View> {
-    let dir = resolve(&music_root(), &input.dir)?;
+    if !input.dir.trim_matches('/').contains('/') {
+        return Err(bad_request("pick a folder inside a library, not the whole library").into());
+    }
+    let dir = locate(input.dir.trim_matches('/'))?;
 
     // `"$@" 2>&1` merges stderr into stdout without re-quoting any argument.
     let mut cmd = Command::new("bash");
@@ -197,6 +236,52 @@ async fn run(cx: &Cx, Form(input): Form<RunForm>) -> Result<impl View> {
     .boxed())
 }
 
+#[derive(Deserialize)]
+struct MoveForm {
+    dir: String,
+    dest: String,
+}
+
+#[page(POST "./move")]
+async fn move_to_music(cx: &Cx, Form(input): Form<MoveForm>) -> Result<impl View> {
+    let rel = input.dir.trim_matches('/');
+    if !rel.contains('/') || rel.starts_with("music/") {
+        return Err(bad_request("only folders inside downloads can be moved to music").into());
+    }
+    let src = locate(rel)?;
+    let dest = input.dest.trim().trim_matches('/').to_owned();
+
+    // A running script may be writing into this folder, so wait for it.
+    let Ok(_guard) = context::<JobLock>(cx).0.try_lock() else {
+        return Err(bad_request("a job is still running; move the folder when it finishes").into());
+    };
+    let target = move_into(&src, &locate("music")?, &dest)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let new_rel = format!("music/{dest}/{name}");
+
+    Ok(view! {
+        <p>"Moved to " <a href=(href!(home).query([("dir", new_rel.clone())]))>(new_rel.as_str())</a></p>
+    })
+}
+
+/// Moves the directory `src` to `<music>/<dest>/<src name>`. Never overwrites.
+fn move_into(src: &Path, music: &Path, dest: &str) -> Result<PathBuf> {
+    let dest_path = Path::new(dest);
+    if dest.is_empty() || !dest_path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(bad_request("destination must be a folder inside music, like \"Artist\"").into());
+    }
+    let parent = music.join(dest_path);
+    std::fs::create_dir_all(&parent)?;
+    // Catches a destination that is a symlink leading out of the library.
+    resolve(music, dest)?;
+    let target = parent.join(src.file_name().ok_or_else(|| bad_request("nothing to move"))?);
+    if target.exists() {
+        return Err(bad_request(format!("{} already exists in music", target.display())).into());
+    }
+    std::fs::rename(src, &target)?;
+    Ok(target)
+}
+
 async fn run_job(mut cmd: Command, tx: &mpsc::UnboundedSender<String>) -> std::io::Result<std::process::ExitStatus> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
@@ -223,6 +308,29 @@ mod tests {
         assert!(resolve(&root, "../secret").is_err());
         assert!(resolve(&root, "Artist/../../secret").is_err());
         assert!(resolve(&root, "missing").is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn move_into_music_never_overwrites_or_escapes() {
+        let base = std::env::temp_dir().join(format!("spotilike-move-test-{}", std::process::id()));
+        let music = base.join("music");
+        let album = base.join("downloads/complete/Album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::create_dir_all(&music).unwrap();
+        std::fs::write(album.join("01.opus"), "x").unwrap();
+
+        for bad in ["", "..", "../x", "Artist/../..", "/etc"] {
+            assert!(move_into(&album, &music, bad).is_err(), "{bad}");
+        }
+        let moved = move_into(&album, &music, "Artist").unwrap();
+        assert!(moved.join("01.opus").exists() && !album.exists());
+
+        // A second album with the same name must not replace the first.
+        std::fs::create_dir_all(&album).unwrap();
+        assert!(move_into(&album, &music, "Artist").is_err());
+        assert!(album.exists() && moved.join("01.opus").exists());
 
         std::fs::remove_dir_all(&base).unwrap();
     }
